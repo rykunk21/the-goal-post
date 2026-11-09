@@ -17,7 +17,6 @@ from .raw_espn_college import extract_raw_espn
 CFB_COLUMNS=['game_id','game_row_number','id_play','year','week','home','away',
  'home_team_id','away_team_id','pos_team','def_pos_team','pos_team_score','def_pos_team_score',
  'period','TimeSecsRem','down','distance','yards_to_goal','play_type']
-CUTOFF='2026-09-23T23:59:59Z'
 
 
 def write_json(path,value):
@@ -28,7 +27,7 @@ def schedules(root):
     rows=[]
     d=pd.read_csv(root/'nfl-schedule.csv')
     d=d[d.season.between(2023,2026) & d.home_score.notna() & d.away_score.notna() &
-        (d.game_type!='PRE') & (pd.to_datetime(d.gameday,utc=True)<=pd.Timestamp(CUTOFF))]
+        (d.game_type!='PRE')]
     for r in d.itertuples():
         rows.append(dict(league='nfl',game_id=str(r.game_id),season=int(r.season),week=int(r.week),
             season_type=r.game_type,game_date=str(r.gameday),date_precision='calendar_date',
@@ -40,8 +39,7 @@ def schedules(root):
     for year in range(2023,2027):
         d=pd.read_parquet(root/f'cfb_schedules-{year}.parquet')
         d=d[(d.completed==True) & d.home_points.notna() & d.away_points.notna() &
-            (d.home_division.isin(['fbs','fcs']) | d.away_division.isin(['fbs','fcs'])) &
-            (pd.to_datetime(d.start_date,utc=True)<=pd.Timestamp(CUTOFF))]
+            (d.home_division.isin(['fbs','fcs']) | d.away_division.isin(['fbs','fcs']))]
         for r in d.itertuples():
             rows.append(dict(league='college',game_id=str(r.game_id),season=int(r.season),week=int(r.week),
                 season_type=str(r.season_type),game_date=str(r.start_date),date_precision='scheduled_utc',
@@ -232,7 +230,7 @@ def export(root,nfl2023,out,reuse=None,raw_summaries=None):
                 latest_parsed_date=max((r['game_date'] for r in selected if r['matrix_status']=='parsed_regulation'),default=None),
                 standalone_fcs_games=sum(r['home_division']=='fcs' and r['away_division']=='fcs' for r in selected),
                 standalone_fcs_parsed=sum(r['home_division']=='fcs' and r['away_division']=='fcs' and r['matrix_status']=='parsed_regulation' for r in selected)))
-    write_json(out/'coverage.json',dict(cutoff=CUTOFF,rows=coverage,sources=sources,source_games_not_in_inventory=source_omissions,
+    write_json(out/'coverage.json',dict(rows=coverage,sources=sources,source_games_not_in_inventory=source_omissions,
         limitation='Inventory is published schedule coverage, not independently proven exhaustive; missing/rejected rows are not trainable. No scheduled updater or full training run.'))
     write_json(out/'exceptions.json',[{k:r[k] for k in ['league','game_id','season','home_team','away_team','game_date','matrix_status','matrix_issue']}
                                      for r in rows if r['matrix_status']!='parsed_regulation'])

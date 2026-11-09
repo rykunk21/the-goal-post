@@ -11,7 +11,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from .build_artifacts import sha256
-from .build_tables import CFB_COLUMNS, CUTOFF
+from .build_tables import CFB_COLUMNS
 
 NFL_COLUMNS = {
     'game_id', 'play_id', 'home_team', 'away_team', 'home_score', 'away_score',
@@ -95,7 +95,7 @@ def fetch(output='artifacts/sources', timeout=120):
             receipt = report['files'].get(name)
             if path.exists() and (not receipt or receipt.get('url') != url or receipt.get('sha256') != sha256(path)):
                 raise ValueError(f'Unverified or changed local file: {path}. Choose a new output directory.')
-        report.update(status='downloading', extraction_cutoff=CUTOFF,
+        report.update(status='downloading',
                       note='Mutable upstream downloads; not a byte-identical reproduction of the original frozen sources.')
         write_manifest(manifest, report)
         try:

@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from .build_tables import export, CUTOFF
+from .build_tables import export
 from .verify_tables import verify as verify_tables
 from .build_reset import rebuild
 from .verify_reset import verify as verify_reset
@@ -65,7 +65,7 @@ def build(sources, output: str | os.PathLike = 'artifacts/transitions', nfl2023=
         if output.exists():
             raise ValueError(f'Output appeared while acquiring build lock: {output}')
         staging = Path(tempfile.mkdtemp(prefix=f'.{output.name}.build-', dir=output.parent))
-        report = dict(status='building', extraction_cutoff=CUTOFF,
+        report = dict(status='building',
                       output=str(output), staging=str(staging), steps=[],
                       started_at=datetime.now(timezone.utc).isoformat(),
                       source_hashes={str(p): sha256(p) for p in inputs})

@@ -1,9 +1,10 @@
 """Main CLI entry point.
 
-No args    → run full pipeline (fetch → build → simulate → compare)
---build    → build transition datasets only
---simulate → run weekly simulations only
---compare  → compare existing simulations to markets only
+No args       → run full pipeline (fetch → build → simulate → compare)
+--refresh     → force rebuild transitions and rerun simulations
+--build       → build transition datasets only
+--simulate    → run weekly simulations only
+--compare     → compare existing simulations to markets only
 """
 import logging
 import shutil
@@ -56,7 +57,7 @@ def _find_latest_weekly() -> Path | None:
     return None
 
 
-def _run_pipeline():
+def _run_pipeline(refresh: bool = False):
     """Orchestrate fetch → build → simulate → compare."""
     import io
     import json
@@ -75,8 +76,8 @@ def _run_pipeline():
 
     # --- Step 2: Transitions ---
     transitions_path = ARTIFACTS
-    if not _transitions_ok():
-        logger.info("Transitions missing — building ...")
+    if refresh or not _transitions_ok():
+        logger.info("Transitions missing or refresh requested — building ...")
         if transitions_path.exists():
             logger.info("Removing stale transitions directory ...")
             shutil.rmtree(transitions_path)
@@ -93,23 +94,27 @@ def _run_pipeline():
     else:
         logger.info("No weekly export found.")
 
-    # Always run weekly to ensure freshness; weekly creates a new timestamped dir
-    logger.info("Running weekly simulations ...")
-    argv = ["--data", str(data_path), "--simulations", "50000"]
-    old_stdout = sys.stdout
-    sys.stdout = io.StringIO()
-    try:
-        rc = weekly_main(argv)
-    except SystemExit as exc:
-        rc = exc.code if isinstance(exc.code, int) else 1
-    finally:
-        output = sys.stdout.getvalue()
-        sys.stdout = old_stdout
-    if rc != 0:
-        raise RuntimeError(f"Weekly simulation failed (exit {rc})")
-    parsed = json.loads(output.strip().splitlines()[-1])
-    export_path = Path(parsed["output"])
-    logger.info("Weekly export written to: %s", export_path)
+    if refresh or export_path is None:
+        if export_path is not None:
+            logger.info("Refresh requested — rebuilding simulations ...")
+        logger.info("Running weekly simulations ...")
+        argv = ["--data", str(data_path), "--simulations", "50000"]
+        old_stdout = sys.stdout
+        sys.stdout = io.StringIO()
+        try:
+            rc = weekly_main(argv)
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 1
+        finally:
+            output = sys.stdout.getvalue()
+            sys.stdout = old_stdout
+        if rc != 0:
+            raise RuntimeError(f"Weekly simulation failed (exit {rc})")
+        parsed = json.loads(output.strip().splitlines()[-1])
+        export_path = Path(parsed["output"])
+        logger.info("Weekly export written to: %s", export_path)
+    else:
+        logger.info("Reusing cached weekly export (pass --refresh to rebuild)")
 
     # --- Step 4: Compare ---
     logger.info("Running market comparison ...")
@@ -118,6 +123,11 @@ def _run_pipeline():
 
 
 def main():
+    # Parse flags before delegating to subcommands
+    refresh = "--refresh" in sys.argv
+    if refresh:
+        sys.argv.remove("--refresh")
+
     # If first arg is --build, --simulate, or --compare, delegate
     if len(sys.argv) > 1:
         cmd = sys.argv[1]
@@ -139,7 +149,7 @@ def main():
 
     # Default: run full pipeline
     try:
-        _run_pipeline()
+        _run_pipeline(refresh=refresh)
     except Exception as exc:
         logger.exception("Pipeline failed")
         key = __import__("os").environ.get("ODDS_API")
