@@ -1,11 +1,11 @@
 import numpy as np
 
-from goalpost.data.base.source import DataSource
-from goalpost.data.base.models import Game
-from goalpost.representation.base.extractor import GameExtractor
-from goalpost.representation.base.models import ExtractedGame, TransitionModel
-from goalpost.simulation.base.engine import Simulator
-from goalpost.simulation.base.models import GameOutcome
+from data.base.source import DataSource
+from data.base.models import Game
+from representation.base.extractor import GameExtractor
+from representation.base.models import ExtractedGame, TransitionModel
+from simulation.base.engine import Simulator
+from simulation.base.models import GameOutcome
 
 
 class ToyGameExtractor(GameExtractor):

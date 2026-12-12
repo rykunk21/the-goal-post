@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.scripts]
-goalpost = "goalpost.cli.main:main"
+goalpost = "cli.main:main"
 
 [project.optional-dependencies]
 dev = [
@@ -36,4 +36,4 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/goalpost"]
+packages = ["src/cli", "src/data", "src/representation", "src/simulation", "src/tui"]
