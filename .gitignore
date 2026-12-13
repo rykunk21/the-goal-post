@@ -9,3 +9,6 @@ __pycache__/
 artifacts/
 dist/
 *.egg-info/
+
+
+.env
