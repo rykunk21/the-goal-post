@@ -132,23 +132,23 @@ class NFLEngine(Simulator):
 
     @staticmethod
     def _get_probs(model, ctx, state):
-        """Return probability dict, falling back from team prior to global prior to uniform."""
-        # Try team-specific prior first (layer 2)
+        """Return probability dict, falling back from game matrix to team prior to global to uniform."""
+        # Layer 3: game-specific matrix (most specific)
+        probs = model.get_probabilities(ctx, state)
+        if probs:
+            return probs
+        # Layer 2: team-specific prior
         if hasattr(model, '_team_prior_matrix') and model._team_prior_matrix is not None:
             row = model._team_prior_matrix[ctx, state]
             nz = np.flatnonzero(row)
             if len(nz) > 0:
                 return {int(j): float(row[j]) for j in nz}
-        # Fall back to global prior (layer 1)
+        # Layer 1: global prior (league average)
         if hasattr(model, '_fallback_matrix') and model._fallback_matrix is not None:
             fb = model._fallback_matrix[ctx, state]
             nz = np.flatnonzero(fb)
             if len(nz) > 0:
                 return {int(j): float(fb[j]) for j in nz}
-        # Last resort: the game matrix itself (layer 3)
-        probs = model.get_probabilities(ctx, state)
-        if probs:
-            return probs
         # Ultimate fallback: uniform over valid destinations for this state
         mask = model.validity_mask
         valid = np.flatnonzero(mask[state, :])

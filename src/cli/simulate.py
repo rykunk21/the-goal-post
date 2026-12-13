@@ -1,5 +1,8 @@
 """Simulation CLI entry point."""
 import argparse
+import hashlib
+import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Dict, Tuple
@@ -11,6 +14,74 @@ from representation.nfl.model import NFLTransitionModel
 from representation.nfl.builder import N_CONTEXTS, N_STATES, N_PHYSICAL_STATES, build_validity_mask
 from representation.nfl.timing import load_timing_for_game
 from simulation.nfl.weekly import weekly_runner
+
+logger = logging.getLogger("goalpost.simulate")
+
+
+def _cache_dir() -> Path:
+    return Path.home() / ".cache" / "goalpost" / "simulations"
+
+
+def _make_cache_key(request: SimulationRequest) -> str:
+    """Build a deterministic cache key from a SimulationRequest."""
+    upcoming = request.upcoming_games or []
+    key_data = {
+        "dataset_dir": str(request.dataset_dir.resolve()),
+        "week": request.week,
+        "season": request.season,
+        "n_sims": request.n_sims,
+        "seed": request.seed,
+        "upcoming_games": sorted(
+            [{k: g[k] for k in ("game_id", "home", "away")} for g in upcoming],
+            key=lambda g: g["game_id"],
+        ),
+    }
+    raw = json.dumps(key_data, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _find_cache(request: SimulationRequest) -> Path | None:
+    """Return the path to a valid cache entry, or None if none exists."""
+    cache_dir = _cache_dir()
+    if not cache_dir.exists():
+        return None
+    key = _make_cache_key(request)
+    cache_path = cache_dir / f"{key}.json"
+    if not cache_path.exists():
+        return None
+    # Validate that the dataset hasn't been modified since caching
+    dataset_file = request.dataset_dir / "vae_dataset.parquet"
+    if not dataset_file.exists():
+        return None
+    dataset_mtime = dataset_file.stat().st_mtime
+    cache_mtime = cache_path.stat().st_mtime
+    if dataset_mtime > cache_mtime:
+        return None
+    return cache_path
+
+
+def _load_cache(path: Path) -> SimulationResult:
+    """Load a SimulationResult from a JSON cache file."""
+    data = json.loads(path.read_text())
+    return SimulationResult(
+        game_results=data["game_results"],
+        week=data["week"],
+        season=data["season"],
+    )
+
+
+def _save_cache(request: SimulationRequest, result: SimulationResult) -> None:
+    """Persist a SimulationResult to the cache."""
+    cache_dir = _cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key = _make_cache_key(request)
+    cache_path = cache_dir / f"{key}.json"
+    payload = {
+        "game_results": result.game_results,
+        "week": result.week,
+        "season": result.season,
+    }
+    cache_path.write_text(json.dumps(payload, indent=2))
 
 
 def _flat_len() -> int:
@@ -43,15 +114,15 @@ def _extract_team_priors(df: pl.DataFrame) -> Dict[str, dict]:
         c for c in df.columns
         if c.startswith("home_") and c not in (
             "home_team", "home_score", "home_available",
-            "home_prior_available",
-        ) and not c.startswith("home_prior_")
+            "home_prior_available", "home_timing_mean",
+        ) and not c.startswith("home_prior_") and not c.startswith("home_start_")
     ]
     away_cols = [
         c for c in df.columns
         if c.startswith("away_") and c not in (
             "away_team", "away_score", "away_available",
-            "away_prior_available",
-        ) and not c.startswith("away_prior_")
+            "away_prior_available", "away_timing_mean",
+        ) and not c.startswith("away_prior_") and not c.startswith("away_start_")
     ]
     home_prior_cols = [c for c in df.columns if c.startswith("home_prior_") and c != "home_prior_available"]
     away_prior_cols = [c for c in df.columns if c.startswith("away_prior_") and c != "away_prior_available"]
@@ -116,14 +187,57 @@ def _extract_team_priors(df: pl.DataFrame) -> Dict[str, dict]:
                     parts = c.split("_")
                     if len(parts) == 5 and parts[1] == "ctx" and parts[3] == "state":
                         s = int(parts[4])
-                        start_probs[ctx, s] = float(r[c])
+                        val = r[c]
+                        if val is not None:
+                            start_probs[ctx, s] = float(val)
             hm.load_start_states(start_probs)
             am.load_start_states(start_probs)
 
-        timing_mean = rows[0].get("global_timing_mean")
-        if timing_mean is not None:
-            hm.load_timing(float(timing_mean))
-            am.load_timing(float(timing_mean))
+        # Load team-specific start states when available
+        for prefix, model, team in (
+            ("home_start", hm, home_team),
+            ("away_start", am, away_team),
+        ):
+            team_start_cols = [
+                c for c in rows[0].keys()
+                if c.startswith(f"{prefix}_ctx_")
+            ]
+            if team_start_cols:
+                team_start_probs = np.zeros((N_CONTEXTS, N_PHYSICAL_STATES), dtype=np.float32)
+                for r in rows:
+                    ctx = r["context_index"]
+                    for c in team_start_cols:
+                        parts = c.split("_")
+                        if len(parts) == 6 and parts[2] == "ctx" and parts[4] == "state":
+                            s = int(parts[5])
+                            val = r[c]
+                            if val is not None:
+                                team_start_probs[ctx, s] = float(val)
+                model.load_start_states(team_start_probs)
+                # Store in team_latest_prior for upcoming games
+                if team in team_latest_prior:
+                    team_latest_prior[team]["start_state_probs"] = team_start_probs.copy()
+
+        # Load team-specific timing means when available
+        hm_timing_mean = rows[0].get("home_timing_mean")
+        am_timing_mean = rows[0].get("away_timing_mean")
+        if hm_timing_mean is not None:
+            hm.load_timing(float(hm_timing_mean))
+            if home_team in team_latest_prior:
+                team_latest_prior[home_team]["timing_mean"] = float(hm_timing_mean)
+        if am_timing_mean is not None:
+            am.load_timing(float(am_timing_mean))
+            if away_team in team_latest_prior:
+                team_latest_prior[away_team]["timing_mean"] = float(am_timing_mean)
+        # Fallback to global if team-specific not present
+        if hm_timing_mean is None:
+            global_timing_mean = rows[0].get("global_timing_mean")
+            if global_timing_mean is not None:
+                hm.load_timing(float(global_timing_mean))
+        if am_timing_mean is None:
+            global_timing_mean = rows[0].get("global_timing_mean")
+            if global_timing_mean is not None:
+                am.load_timing(float(global_timing_mean))
 
         gid_str = game_id[0] if isinstance(game_id, tuple) else game_id
         timing = load_timing_for_game(gid_str)
@@ -217,9 +331,10 @@ def _build_upcoming_models(upcoming: List[dict], models: dict, team_priors: dict
         hm = NFLTransitionModel.from_flat(z, home, game_id, away)
         am = NFLTransitionModel.from_flat(z, away, game_id, home)
 
-        hm.load_matrix(home_prior["prior"])
-        am.load_matrix(away_prior["prior"])
+        hm.load_prior(home_prior["prior"])
+        am.load_prior(away_prior["prior"])
 
+        # Set global fallback matrix and defaults for both models
         if models:
             ref = next(iter(models.values()))
             if hasattr(ref, '_fallback_matrix'):
@@ -231,6 +346,15 @@ def _build_upcoming_models(upcoming: List[dict], models: dict, team_priors: dict
             if hasattr(ref, '_global_timing_mean') and ref._global_timing_mean is not None:
                 hm.load_timing(ref._global_timing_mean)
                 am.load_timing(ref._global_timing_mean)
+
+        # Override with team-specific start states and timing when available
+        for team, model in ((home, hm), (away, am)):
+            if team in team_priors:
+                tp = team_priors[team]
+                if tp.get("start_state_probs") is not None:
+                    model.load_start_states(tp["start_state_probs"])
+                if tp.get("timing_mean") is not None:
+                    model.load_timing(tp["timing_mean"])
 
         result_models[(home, game_id)] = hm
         result_models[(away, game_id)] = am
@@ -244,6 +368,12 @@ def _build_upcoming_models(upcoming: List[dict], models: dict, team_priors: dict
 
 
 def run_simulation(request: SimulationRequest) -> SimulationResult:
+    # Try cache first
+    cache_path = _find_cache(request)
+    if cache_path is not None:
+        logger.info("Using cached simulation result: %s", cache_path)
+        return _load_cache(cache_path)
+
     models, game_info, team_priors = _load_dataset_as_models(
         request.dataset_dir, request.week, request.season
     )
@@ -260,11 +390,14 @@ def run_simulation(request: SimulationRequest) -> SimulationResult:
         return SimulationResult(game_results=[], week=request.week, season=request.season)
 
     results = weekly_runner(games, models, n_sims=request.n_sims, seed=request.seed)
-    return SimulationResult(
+    result = SimulationResult(
         game_results=results,
         week=request.week,
         season=request.season,
     )
+    _save_cache(request, result)
+    logger.info("Cached simulation result for future runs")
+    return result
 
 
 def main():

@@ -83,6 +83,10 @@ def generate_dataset(request: DatasetRequest) -> DatasetResult:
             start_state_probs=table.start_state_probs,
             global_timing_mean=table.global_timing_mean,
             global_timing_std=table.global_timing_std,
+            home_start_state_probs=table.team_start_state_probs.get(game.home),
+            away_start_state_probs=table.team_start_state_probs.get(game.away),
+            home_timing_mean=table.team_timing_mean.get(game.home),
+            away_timing_mean=table.team_timing_mean.get(game.away),
         ))
 
     df = dataset_builder.build(observations)

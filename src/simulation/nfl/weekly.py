@@ -5,7 +5,12 @@ import numpy as np
 
 from .engine import NFLEngine
 from .markets import over_under_probability, spread_cover_probability, moneyline_probability
-from representation.nfl.model import NFLTransitionModel
+
+
+def _game_seed(seed: int, game_id: str) -> int:
+    """Derive an independent, reproducible seed from a slate seed and game ID."""
+    seed_sequence = np.random.SeedSequence([int(seed) % (2**32), *str(game_id).encode()])
+    return int(seed_sequence.generate_state(1, dtype=np.uint32)[0])
 
 
 def week_for_date(date: datetime) -> int:
@@ -31,7 +36,9 @@ def weekly_runner(games: list, models: dict, n_sims: int = 10000, seed: int = 0)
         away_model = models.get((game["away_team"], game["game_id"]))
         if home_model is None or away_model is None:
             continue
-        outcomes = engine.simulate(home_model, away_model, n_sims=n_sims, seed=seed)
+        outcomes = engine.simulate(
+            home_model, away_model, n_sims=n_sims, seed=_game_seed(seed, game["game_id"])
+        )
         home_scores = np.array([o.home_score for o in outcomes])
         away_scores = np.array([o.away_score for o in outcomes])
         spreads = home_scores - away_scores

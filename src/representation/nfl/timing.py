@@ -30,6 +30,7 @@ class NFLTimingData:
         self._primary: dict[tuple[int, int, int], list[float]] = {}
         # Fallback timing: dict[(bucket, src, dst)] -> list[float] of elapsed times
         self._fallback: dict[tuple[int, int, int], list[float]] = {}
+        self._global_timing: NFLTimingData | None = None
         self._validated = False
 
     def add(self, ctx: int, src: int, dst: int, elapsed: float) -> None:
@@ -51,24 +52,33 @@ class NFLTimingData:
         """Return primary timing array, or None if absent."""
         return self._primary.get((ctx, src, dst))
 
+    def extend(self, other: NFLTimingData) -> None:
+        """Append observations from another empirical timing collection."""
+        for (ctx, src, dst), times in other._primary.items():
+            for elapsed in times:
+                self.add(ctx, src, dst, elapsed)
+
     def get_fallback(self, ctx: int, src: int, dst: int) -> list[float] | None:
         """Return same-time-bucket fallback timing array, or None."""
         return self._fallback.get((_time_bucket(ctx), src, dst))
 
     def sample_duration(self, ctx: int, src: int, dst: int, rng: np.random.Generator) -> float:
-        """Sample an elapsed duration for (ctx, src, dst), using fallback if needed.
+        """Sample team timing, backing off to its transition and global data.
 
-        Raises ValueError if no timing evidence exists at either level.
+        Sparse exact-context observations are blended with the team's other
+        observations for that transition. This keeps one-play rows from being
+        treated as certain while retaining team-specific timing.
         """
-        times = self.get(ctx, src, dst)
-        if times is None or len(times) == 0:
-            times = self.get_fallback(ctx, src, dst)
-        if times is None or len(times) == 0:
+        exact = self.get(ctx, src, dst) or []
+        team = self.get_fallback(ctx, src, dst) or []
+        times = [*exact, *team]
+        if not times and self._global_timing is not None:
+            return self._global_timing.sample_duration(ctx, src, dst, rng)
+        if not times:
             raise ValueError(
                 f"No timing evidence for transition (ctx={ctx}, src={src}, dst={dst}) "
                 f"at primary or same-time-bucket fallback level"
             )
-        # Uniform sample from observed durations (same as reference)
         idx = int(rng.integers(len(times)))
         return float(times[idx])
 

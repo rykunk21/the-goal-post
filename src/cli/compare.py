@@ -63,7 +63,7 @@ class ComparisonRow:
     model_prob: float
     market_line: Optional[float]
     market_odds: Optional[int]
-    edge: float
+    edge: Optional[float]  # None when no odds data available
 
 
 def _implied_probability(american_odds: int) -> float:
@@ -74,9 +74,11 @@ def _implied_probability(american_odds: int) -> float:
 
 
 def _find_best_quote(quotes: tuple[MarketQuote, ...], ref: str, participant: str) -> Optional[MarketQuote]:
+    """Find the most recent quote for a participant, using canonical name matching."""
+    target = _canonical(participant)
     matching = [
         q for q in quotes
-        if q.reference == ref and participant.lower() in q.participant.lower()
+        if q.reference == ref and _canonical(q.participant) == target
     ]
     if not matching:
         return None
@@ -150,7 +152,7 @@ def run_compare(sim_result: SimulationResult, snapshot: MarketSnapshot | None = 
 
         matched += 1
 
-        # Spread
+        # Spread — always show, even when odds are missing
         spread = game["spread"]
         model_home_cover = spread["home_covers"]
         spread_market = _extract_market_line(matched_event, "spreads", home, away)
@@ -167,8 +169,19 @@ def run_compare(sim_result: SimulationResult, snapshot: MarketSnapshot | None = 
                 market_odds=odds,
                 edge=model_home_cover - market_impl,
             ))
+        else:
+            rows.append(ComparisonRow(
+                game_id=game["game_id"],
+                home_team=home,
+                away_team=away,
+                market="spread",
+                model_prob=model_home_cover,
+                market_line=None,
+                market_odds=None,
+                edge=None,
+            ))
 
-        # Total
+        # Total — always show, even when odds are missing
         total = game["total"]
         model_over = total["over"]
         total_market = _extract_market_line(matched_event, "totals", home, away)
@@ -185,8 +198,19 @@ def run_compare(sim_result: SimulationResult, snapshot: MarketSnapshot | None = 
                 market_odds=odds,
                 edge=model_over - market_impl,
             ))
+        else:
+            rows.append(ComparisonRow(
+                game_id=game["game_id"],
+                home_team=home,
+                away_team=away,
+                market="total",
+                model_prob=model_over,
+                market_line=None,
+                market_odds=None,
+                edge=None,
+            ))
 
-        # Moneyline
+        # Moneyline — always show, even when odds are missing
         ml = game["moneyline"]
         model_home_win = ml["home_win"]
         ml_market = _extract_market_line(matched_event, "h2h", home, away)
@@ -203,37 +227,146 @@ def run_compare(sim_result: SimulationResult, snapshot: MarketSnapshot | None = 
                 market_odds=odds,
                 edge=model_home_win - market_impl,
             ))
+        else:
+            rows.append(ComparisonRow(
+                game_id=game["game_id"],
+                home_team=home,
+                away_team=away,
+                market="moneyline",
+                model_prob=model_home_win,
+                market_line=None,
+                market_odds=None,
+                edge=None,
+            ))
+
+    # Also add rows for games with NO odds data at all
+    for game in sim_result.game_results:
+        home = game["home_team"]
+        away = game["away_team"]
+        home_canon = _canonical(home)
+        away_canon = _canonical(away)
+        matched_event = market_lookup.get((home_canon, away_canon)) or market_lookup.get((away_canon, home_canon))
+        if matched_event is not None:
+            continue  # already handled above
+        # No market data at all — still show model probs
+        rows.append(ComparisonRow(
+            game_id=game["game_id"],
+            home_team=home,
+            away_team=away,
+            market="spread",
+            model_prob=game["spread"]["home_covers"],
+            market_line=None,
+            market_odds=None,
+            edge=None,
+        ))
+        rows.append(ComparisonRow(
+            game_id=game["game_id"],
+            home_team=home,
+            away_team=away,
+            market="total",
+            model_prob=game["total"]["over"],
+            market_line=None,
+            market_odds=None,
+            edge=None,
+        ))
+        rows.append(ComparisonRow(
+            game_id=game["game_id"],
+            home_team=home,
+            away_team=away,
+            market="moneyline",
+            model_prob=game["moneyline"]["home_win"],
+            market_line=None,
+            market_odds=None,
+            edge=None,
+        ))
 
     logger.info("Market matching: %d matched, %d unmatched", matched, unmatched)
     return rows
+
+
+def _suggested_bet(row: ComparisonRow) -> str:
+    """Return a human-readable suggested bet based on edge direction."""
+    # No odds — can't compute edge, but we can still show model lean
+    if row.edge is None:
+        if row.market == "spread":
+            # Without a line, just show which side the model favors
+            return f"Lean {row.home_team}" if row.model_prob > 0.5 else f"Lean {row.away_team}"
+        if row.market == "total":
+            return "Lean OVER" if row.model_prob > 0.5 else "Lean UNDER"
+        if row.market == "moneyline":
+            return f"Lean {row.home_team}" if row.model_prob > 0.5 else f"Lean {row.away_team}"
+        return "N/A"
+
+    if row.market == "spread" and row.market_line is not None:
+        if row.edge > 0:
+            return f"{row.home_team} {row.market_line:+.1f}"
+        else:
+            return f"{row.away_team} {-row.market_line:+.1f}"
+    if row.market == "total" and row.market_line is not None:
+        if row.edge > 0:
+            return f"OVER {row.market_line:.1f}"
+        else:
+            return f"UNDER {row.market_line:.1f}"
+    if row.market == "moneyline":
+        if row.edge > 0:
+            return f"{row.home_team} ML"
+        else:
+            return f"{row.away_team} ML"
+    return "N/A"
 
 
 def _format_table(rows: list[ComparisonRow]) -> str:
     if not rows:
         return "No market comparisons available."
 
-    lines = []
-    lines.append(f"{'='*100}")
-    lines.append(f"{'Game':<25} {'Market':<12} {'Model%':<10} {'Line':<10} {'Odds':<10} {'Edge':<10} {'Rating':<10}")
-    lines.append(f"{'-'*100}")
+    # Sort by absolute edge descending; None edges (no odds) go to the bottom
+    rows_sorted = sorted(
+        rows,
+        key=lambda r: (abs(r.edge) if r.edge is not None else -1, r.edge is not None),
+        reverse=True,
+    )
 
-    for row in rows:
+    lines = []
+    lines.append(f"{'='*120}")
+    lines.append(
+        f"{'Game':<26} {'Market':<10} {'Model%':<8} {'Suggested Bet':<22} "
+        f"{'Odds':<8} {'Edge':<10} {'Conf':<8}"
+    )
+    lines.append(f"{'-'*120}")
+
+    for row in rows_sorted:
         game_str = f"{row.home_team} vs {row.away_team}"
-        line_str = f"{row.market_line:+.1f}" if row.market_line is not None else "N/A"
         odds_str = str(row.market_odds) if row.market_odds is not None else "N/A"
-        edge_pct = row.edge * 100
-        rating = "STRONG" if abs(edge_pct) > 5 else "MODERATE" if abs(edge_pct) > 2 else "WEAK"
-        direction = "+" if edge_pct > 0 else ""
+        bet = _suggested_bet(row)
+        if row.edge is not None:
+            edge_pct = row.edge * 100
+            conf = (
+                "STRONG" if abs(edge_pct) > 5
+                else "MODERATE" if abs(edge_pct) > 2
+                else "WEAK"
+            )
+            direction = "+" if edge_pct > 0 else ""
+            edge_str = f"{direction}{edge_pct:+.1f}%"
+        else:
+            edge_str = "N/A"
+            conf = "—"
         lines.append(
-            f"{game_str:<25} {row.market:<12} "
-            f"{row.model_prob*100:>7.1f}%   {line_str:<10} "
-            f"{odds_str:<10} {direction}{edge_pct:>+6.1f}%   {rating:<10}"
+            f"{game_str:<26} {row.market:<10} "
+            f"{row.model_prob*100:>6.1f}%  {bet:<22} "
+            f"{odds_str:<8} {edge_str:<10} {conf:<8}"
         )
 
-    lines.append(f"{'='*100}")
-    lines.append(f"Total edges found: {len(rows)}")
-    strong = sum(1 for r in rows if abs(r.edge) > 0.05)
-    lines.append(f"Strong edges (|>5%|): {strong}")
+    lines.append(f"{'='*120}")
+    with_odds = sum(1 for r in rows_sorted if r.edge is not None)
+    without_odds = sum(1 for r in rows_sorted if r.edge is None)
+    strong = sum(1 for r in rows_sorted if r.edge is not None and abs(r.edge) > 0.05)
+    moderate = sum(1 for r in rows_sorted if r.edge is not None and 0.02 < abs(r.edge) <= 0.05)
+    lines.append(
+        f"Total comparisons: {len(rows_sorted)}  |  "
+        f"With odds: {with_odds}  |  "
+        f"Without odds: {without_odds}  |  "
+        f"Strong: {strong}  |  Moderate: {moderate}"
+    )
     return "\n".join(lines)
 
 

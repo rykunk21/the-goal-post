@@ -73,6 +73,24 @@ class VAEDatasetBuilder:
                     for s in range(N_PHYSICAL_STATES):
                         row[f"start_ctx_{c}_state_{s}"] = float(obs.start_state_probs[c, s])
 
+            # Team start-state fields were added after the original global fields.
+            for prefix, probs in (
+                ("home_start", obs.home_start_state_probs),
+                ("away_start", obs.away_start_state_probs),
+            ):
+                if probs is not None:
+                    for c in range(N_CONTEXTS):
+                        for s in range(N_PHYSICAL_STATES):
+                            row[f"{prefix}_ctx_{c}_state_{s}"] = float(probs[c, s])
+            row["home_timing_mean"] = (
+                obs.home_timing_mean if obs.home_timing_mean is not None
+                else row["global_timing_mean"]
+            )
+            row["away_timing_mean"] = (
+                obs.away_timing_mean if obs.away_timing_mean is not None
+                else row["global_timing_mean"]
+            )
+
             rows.append(row)
 
         schema = self._build_schema()
@@ -112,6 +130,12 @@ class VAEDatasetBuilder:
         for c in range(N_CONTEXTS):
             for s in range(N_PHYSICAL_STATES):
                 base[f"start_ctx_{c}_state_{s}"] = pl.Float32
+        for prefix in ("home_start", "away_start"):
+            for c in range(N_CONTEXTS):
+                for s in range(N_PHYSICAL_STATES):
+                    base[f"{prefix}_ctx_{c}_state_{s}"] = pl.Float32
+        base["home_timing_mean"] = pl.Float32
+        base["away_timing_mean"] = pl.Float32
         return base
 
     def write(self, df: pl.DataFrame, path: Path):

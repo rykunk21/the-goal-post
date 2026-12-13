@@ -3,6 +3,7 @@ import numpy as np
 
 from ..base.builder import TransitionBuilder, GameTable
 from .extractor import NFLExtractedGame, N_PHYSICAL_STATES, context_index
+from .timing import NFLTimingData
 
 N_STATES = 76
 N_CONTEXTS = 9
@@ -59,6 +60,9 @@ class NFLGameTable(GameTable):
         start_state_probs: np.ndarray | None = None,
         global_timing_mean: float | None = None,
         global_timing_std: float | None = None,
+        team_start_state_probs: dict | None = None,
+        team_timing: dict | None = None,
+        team_timing_mean: dict | None = None,
     ):
         # matrices: {(team, game): (C, N, N) array}
         self.matrices = matrices
@@ -69,6 +73,9 @@ class NFLGameTable(GameTable):
         self.start_state_probs = start_state_probs
         self.global_timing_mean = global_timing_mean
         self.global_timing_std = global_timing_std
+        self.team_start_state_probs = team_start_state_probs or {}
+        self.team_timing = team_timing or {}
+        self.team_timing_mean = team_timing_mean or {}
 
 
 def _counts_to_probs(counts, totals, own_pts_sum, opp_pts_sum):
@@ -87,6 +94,46 @@ def _counts_to_probs(counts, totals, own_pts_sum, opp_pts_sum):
         probs[:, s, :] = 0
         probs[:, s, s] = 1.0
     return probs, own_pts, opp_pts
+
+
+def _row_with_fallback(
+    counts: np.ndarray,
+    ctx: int,
+    state: int,
+    prior: np.ndarray | None,
+    strength: float,
+) -> np.ndarray | None:
+    """Dirichlet-smooth a row with the nearest empirical prior available."""
+    row = np.asarray(counts[ctx, state], dtype=np.float64)
+    if prior is None and row.sum() == 0:
+        # Score is sparse within a time bucket; pool that team's score contexts.
+        row = counts[ctx // 3 * 3:ctx // 3 * 3 + 3, state].sum(axis=0)
+    if row.sum() == 0:
+        return None
+    if prior is not None:
+        prior_row = np.asarray(prior[ctx, state], dtype=np.float64)
+        if prior_row.sum() == 0:
+            prior_row = prior[ctx // 3 * 3:ctx // 3 * 3 + 3, state].sum(axis=0)
+        if prior_row.sum() > 0:
+            row = row + strength * prior_row / prior_row.sum()
+    return (row / row.sum()).astype(np.float32)
+
+
+def _smooth_matrix(
+    counts: np.ndarray, prior: np.ndarray | None = None, strength: float = 20.0
+) -> np.ndarray:
+    """Estimate probabilities from counts without turning unobserved rows uniform."""
+    result = np.zeros_like(counts, dtype=np.float32)
+    for ctx in range(N_CONTEXTS):
+        for state in range(N_STATES):
+            row = _row_with_fallback(counts, ctx, state, prior, strength)
+            if row is not None:
+                result[ctx, state] = row
+    # Absorbing states self-loop with probability 1.0
+    for s in (ABSORBING_FG, ABSORBING_TD, ABSORBING_TO, ABSORBING_PUNT):
+        result[:, s, :] = 0
+        result[:, s, s] = 1.0
+    return result
 
 
 class NFLTransitionBuilder(TransitionBuilder):
@@ -114,7 +161,11 @@ class NFLTransitionBuilder(TransitionBuilder):
 
         # Start-state and timing accumulators (I8, I10)
         start_counts = np.zeros((N_CONTEXTS, N_PHYSICAL_STATES), dtype=np.int32)
+        team_start_counts: dict[str, np.ndarray] = {}
         elapsed_times: list[float] = []
+        team_elapsed_times: dict[str, list[float]] = {}
+        team_timing: dict[str, NFLTimingData] = {}
+        global_timing = NFLTimingData()
 
         for game in sorted_games:
             # Accumulate start-state distribution from game.starts
@@ -122,6 +173,10 @@ class NFLTransitionBuilder(TransitionBuilder):
                 ctx = context_index(st["remaining"], st["home_points"] - st["away_points"])
                 if 0 <= st["state"] < N_PHYSICAL_STATES:
                     start_counts[ctx, st["state"]] += 1
+                team_start_counts.setdefault(
+                    game.home if st["home_offense"] else game.away,
+                    np.zeros((N_CONTEXTS, N_PHYSICAL_STATES), dtype=np.int32),
+                )[ctx, st["state"]] += 1
 
             # Accumulate global timing
             for e in game.events:
@@ -131,6 +186,13 @@ class NFLTransitionBuilder(TransitionBuilder):
                 dst = _map_destination(e)
                 if dst == -1 or src >= N_PHYSICAL_STATES:
                     continue
+                team_elapsed_times.setdefault(
+                    game.home if e.home_offense else game.away, []
+                ).append(float(e.elapsed))
+                team_timing.setdefault(
+                    game.home if e.home_offense else game.away, NFLTimingData()
+                ).add(ctx, src, dst, float(e.elapsed))
+                global_timing.add(ctx, src, dst, float(e.elapsed))
                 global_counts[ctx, src, dst] += 1
                 global_totals[ctx, src] += 1
 
@@ -144,7 +206,9 @@ class NFLTransitionBuilder(TransitionBuilder):
                     prior_probs, prior_own_pts, prior_opp_pts = _counts_to_probs(
                         prior_counts, prior_totals, prior_own, prior_opp
                     )
-                    team_priors[(team, game.game_id)] = (prior_probs, prior_own_pts, prior_opp_pts)
+                    team_priors[(team, game.game_id)] = (
+                        _smooth_matrix(prior_counts, global_counts), prior_own_pts, prior_opp_pts
+                    )
 
                 # --- Build this game's per-team matrix ---
                 counts = np.zeros((N_CONTEXTS, N_STATES, N_STATES), dtype=np.int32)
@@ -174,7 +238,7 @@ class NFLTransitionBuilder(TransitionBuilder):
                     totals[ctx, src] += 1
 
                 probs, own_pts, opp_pts = _counts_to_probs(counts, totals, own_pts_sum, opp_pts_sum)
-                matrices[(team, game.game_id)] = probs
+                matrices[(team, game.game_id)] = _smooth_matrix(counts, global_counts)
                 point_values[(team, game.game_id)] = (own_pts, opp_pts)
 
                 # --- Update team accumulator AFTER storing this game ---
@@ -189,24 +253,27 @@ class NFLTransitionBuilder(TransitionBuilder):
                 team_opp_sum[team] += opp_pts_sum
 
         # Build global fallback matrix from all accumulated events
-        global_probs = np.zeros((N_CONTEXTS, N_STATES, N_STATES), dtype=np.float32)
-        for c in range(N_CONTEXTS):
-            for s in range(N_STATES):
-                if global_totals[c, s] > 0:
-                    global_probs[c, s, :] = global_counts[c, s, :] / global_totals[c, s]
-        for s in (ABSORBING_FG, ABSORBING_TD, ABSORBING_TO, ABSORBING_PUNT):
-            global_probs[:, s, :] = 0
-            global_probs[:, s, s] = 1.0
+        global_probs = _smooth_matrix(global_counts)
 
-        # Normalise start-state distribution per context
-        start_state_probs = np.zeros((N_CONTEXTS, N_PHYSICAL_STATES), dtype=np.float32)
-        for c in range(N_CONTEXTS):
-            total = start_counts[c].sum()
-            if total > 0:
-                start_state_probs[c, :] = start_counts[c, :] / total
+        # Normalise global and team start-state distributions per context
+        def _normalise_starts(counts):
+            totals = counts.sum(axis=1, keepdims=True)
+            return np.divide(
+                counts, totals, out=np.zeros_like(counts, dtype=np.float32), where=totals > 0
+            )
+
+        start_state_probs = _normalise_starts(start_counts)
+        team_start_state_probs = {
+            team: _normalise_starts(counts) for team, counts in team_start_counts.items()
+        }
 
         global_timing_mean = float(np.mean(elapsed_times)) if elapsed_times else 30.0
         global_timing_std = float(np.std(elapsed_times)) if elapsed_times else 0.0
+        for timing in team_timing.values():
+            timing._global_timing = global_timing
+        team_timing_mean = {
+            team: float(np.mean(times)) for team, times in team_elapsed_times.items() if times
+        }
 
         return NFLGameTable(
             matrices,
@@ -217,4 +284,7 @@ class NFLTransitionBuilder(TransitionBuilder):
             start_state_probs,
             global_timing_mean,
             global_timing_std,
+            team_start_state_probs,
+            team_timing,
+            team_timing_mean,
         )

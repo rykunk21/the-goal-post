@@ -35,6 +35,10 @@ class PairedContextObservation:
     start_state_probs: np.ndarray | None = None  # (N_CONTEXTS, N_PHYSICAL_STATES)
     global_timing_mean: float | None = None
     global_timing_std: float | None = None
+    home_start_state_probs: np.ndarray | None = None
+    away_start_state_probs: np.ndarray | None = None
+    home_timing_mean: float | None = None
+    away_timing_mean: float | None = None
 
 
 def _is_available(matrix: np.ndarray) -> bool:
@@ -54,6 +58,10 @@ def extract_paired_observations(
     start_state_probs: np.ndarray | None = None,
     global_timing_mean: float | None = None,
     global_timing_std: float | None = None,
+    home_start_state_probs: np.ndarray | None = None,
+    away_start_state_probs: np.ndarray | None = None,
+    home_timing_mean: float | None = None,
+    away_timing_mean: float | None = None,
 ) -> list[PairedContextObservation]:
     """Extract PairedContextObservation for each of the 9 contexts."""
     observations = []
@@ -87,6 +95,10 @@ def extract_paired_observations(
                 start_state_probs=start_state_probs,
                 global_timing_mean=global_timing_mean,
                 global_timing_std=global_timing_std,
+                home_start_state_probs=home_start_state_probs,
+                away_start_state_probs=away_start_state_probs,
+                home_timing_mean=home_timing_mean,
+                away_timing_mean=away_timing_mean,
             )
         )
     return observations
