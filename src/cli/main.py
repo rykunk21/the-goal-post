@@ -33,12 +33,11 @@ def _fetch_historical_data(sources_dir: Path, target_season: int):
     seasons = sorted({max(2021, target_season - 2), max(2021, target_season - 1), target_season})
     logger.info("Fetching nflverse data for seasons: %s", seasons)
 
+    sources_dir.mkdir(parents=True, exist_ok=True)
     fetched = []
     for season in seasons:
-        season_dir = sources_dir / str(season)
-        season_dir.mkdir(parents=True, exist_ok=True)
         try:
-            paths = fetch_nflverse([season], season_dir)
+            paths = fetch_nflverse([season], sources_dir)
             fetched.extend(paths)
             logger.info("  Season %d: fetched %d file(s)", season, len(paths))
         except Exception as exc:
